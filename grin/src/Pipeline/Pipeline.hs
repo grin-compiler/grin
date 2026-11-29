@@ -8,6 +8,7 @@ module Pipeline.Pipeline
   , EffectStep(..)
   , Path(..)
   , RenderingOption(..)
+  , GCMode(..)  -- Re-export GCMode
   , pattern HPTPass
   , pattern PrintGrin
   , pattern SimplePrintGrin
@@ -27,7 +28,7 @@ import Data.Text (Text)
 import Data.Maybe (maybe, fromJust, fromMaybe)
 import Text.Printf
 import Text.Pretty.Simple (pPrint)
-import Text.PrettyPrint.ANSI.Leijen hiding ((<$>), (</>), (<$$>))
+import Text.PrettyPrint.ANSI.Leijen hiding ((<$>), (</>), (<$$>), Pretty, pretty)
 import qualified Text.Show.Pretty as PP
 
 import Pipeline.Eval
@@ -38,7 +39,7 @@ import Grin.EffectMap hiding (Eff)
 import Pipeline.Optimizations
 import qualified Grin.Statistics as Statistics
 import Grin.Parse
-import Grin.Pretty(showWide, prettyProgram, RenderingOption(..))
+import Grin.Pretty(showWide, prettyProgram, RenderingOption(..), Pretty(..))
 import Transformations.CountVariableUse
 import Transformations.GenerateEval
 import qualified Transformations.Simplifying.Vectorisation2 as Vectorisation2
@@ -83,6 +84,7 @@ import qualified AbstractInterpretation.EffectTracking.CodeGen       as ET
 import qualified AbstractInterpretation.EffectTracking.CodeGenBase   as ET
 import qualified AbstractInterpretation.Sharing.CodeGen              as Sharing
 import qualified Reducer.LLVM.CodeGen as CGLLVM
+import Reducer.LLVM.Base (GCMode(..))
 
 #ifdef WITH_LLVM_HS
 import qualified Reducer.LLVM.JIT as JITLLVM
@@ -96,7 +98,7 @@ import Data.Bifunctor
 import qualified Data.Bimap as Bimap
 import qualified Data.Map as Map
 import qualified Data.Set as Set
-import LLVM.Pretty (ppllvm)
+-- LLVM.Pretty (ppllvm) removed - not available for LLVM 15
 import qualified Data.Text.Lazy.IO as Text
 
 import Control.Monad.State.Class as MonadState (get, put, gets)
@@ -276,6 +278,7 @@ data PipelineOpts = PipelineOpts
   , _poTypedLint :: Bool -- Run HPT before every lint
   , _poSaveBinary :: Bool
   , _poCFiles :: [FilePath]
+  , _poGCMode :: GCMode  -- Garbage collection mode for LLVM codegen
   }
 
 defaultOpts :: PipelineOpts
@@ -289,6 +292,7 @@ defaultOpts = PipelineOpts
   , _poTypedLint    = False
   , _poSaveBinary   = False
   , _poCFiles       = []
+  , _poGCMode       = GC_BumpAllocator  -- Default to bump allocator
   }
 
 type PipelineM a = ReaderT PipelineOpts (StateT PState IO) a
@@ -677,7 +681,7 @@ pureEval evalPlugin showStatistics = do
   (val, stat) <- liftIO $ do
     hSetBuffering stdout NoBuffering
     evalProgram (PureReducer evalPlugin) e
-  when showStatistics $ pipelineLog $ show $ pretty stat
+  when showStatistics $ pipelineLog $ maybe "No statistics" (show . pretty) stat
   pipelineLog $ show $ pretty val
 
 definionalInterpreterEval :: EvalPlugin -> Bool -> PipelineM ()
@@ -686,7 +690,7 @@ definionalInterpreterEval evalPlugin showStatistics = do
   (val, stat) <- liftIO $ do
     hSetBuffering stdout NoBuffering
     evalProgram (DefinitionalReducer evalPlugin) e
-  when showStatistics $ pipelineLog $ show $ pretty stat
+  when showStatistics $ pipelineLog $ maybe "No statistics" (show . pretty) stat
   pipelineLog $ show $ pretty val
 
 printGrinM :: RenderingOption -> (Doc -> Doc) -> PipelineM ()
@@ -699,6 +703,8 @@ jitLLVM = do
   e <- use psExp
   Just typeEnv <- use psTypeEnv
 #ifdef WITH_LLVM_HS
+  -- JIT always uses bump allocator (GC_BumpAllocator) regardless of _poGCMode
+  -- because JIT execution is short-lived and doesn't need GC
   val <- liftIO $ JITLLVM.eagerJit (CGLLVM.codeGen typeEnv e) "grinMain"
   pipelineLog $ show $ pretty val
 #else
@@ -745,23 +751,25 @@ saveLLVM path = do
   e <- use psExp
   pipelineStep HPTPass
   Just typeEnv <- use psTypeEnv
+  gcMode <- view poGCMode
   fname <- relPath path
-  let code = CGLLVM.codeGen typeEnv e
+  let code = CGLLVM.codeGenWithGC gcMode typeEnv e
   let llName = printf "%s.ll" fname
   let sName = printf "%s.s" fname
   pipelineLog "* to LLVM *"
+  pipelineLog $ "* GC Mode: " ++ show gcMode ++ " *"
   void $ liftIO $ CGLLVM.toLLVM llName code
   pipelineLog"* LLVM X64 codegen *"
-  llcExe <- liftIO $ fromMaybe "llc-7" <$> lookupEnv "GRIN_LLC"
-  optExe <- liftIO $ fromMaybe "opt-7" <$> lookupEnv "GRIN_OPT"
+  llcExe <- liftIO $ fromMaybe "llc-15" <$> lookupEnv "GRIN_LLC"
+  optExe <- liftIO $ fromMaybe "opt-15" <$> lookupEnv "GRIN_OPT"
   callCommand $ printf "%s -O3 %s | %s -o %s" optExe llName llcExe (sName :: String)
 
 saveExecutable :: Bool -> Path -> PipelineM ()
 saveExecutable debugSymbols path = do
   pipelineLog "* generate llvm x64 optcode *"
   let grinOptCodePath = Rel "grin-opt-code"
-  clangExe <- liftIO $ fromMaybe "clang-7" <$> lookupEnv "GRIN_CC"
-  llcExe <- liftIO $ fromMaybe "llc-7" <$> lookupEnv "GRIN_LLC"
+  clangExe <- liftIO $ fromMaybe "clang-15" <$> lookupEnv "GRIN_CC"
+  llcExe <- liftIO $ fromMaybe "llc-15" <$> lookupEnv "GRIN_LLC"
   pipelineStep $ SaveLLVM grinOptCodePath
   grinOptCodeFile <- relPath grinOptCodePath
   fname <- relPath path
@@ -770,10 +778,22 @@ saveExecutable debugSymbols path = do
     ("%s -O3 -relocation-model=pic -filetype=obj %s.ll" ++ if debugSymbols then " -debugger-tune=gdb" else "")
     llcExe grinOptCodeFile
   cfg <- ask
+  -- Build GC-specific flags
+  gcInclude <- liftIO $ fromMaybe "" <$> lookupEnv "GC_INCLUDE"
+  gcLib <- liftIO $ fromMaybe "" <$> lookupEnv "GC_LIB"
+  let gcFlags = case _poGCMode cfg of
+        GC_Boehm -> unwords
+          [ "-DUSE_BOEHM_GC"
+          , if null gcInclude then "" else "-I" ++ gcInclude
+          , if null gcLib then "" else "-L" ++ gcLib
+          , "-lgc"
+          ]
+        GC_BumpAllocator -> ""
+  pipelineLog $ "* GC Flags: " ++ (if null gcFlags then "(none)" else gcFlags) ++ " *"
   callCommand $ printf
     -- TODO: Support defining libraries for ffi and primops.
-    ("%s -lm -O3 %s %s.o -s -o %s" ++ if debugSymbols then " -g" else "")
-    clangExe (intercalate " " $ _poCFiles cfg) grinOptCodeFile fname
+    ("%s -lm -O3 %s %s %s.o -s -o %s" ++ if debugSymbols then " -g" else "")
+    clangExe gcFlags (intercalate " " $ _poCFiles cfg) grinOptCodeFile fname
 
 debugTransformation :: (Exp -> Exp) -> PipelineM ()
 debugTransformation t = do
@@ -802,7 +822,9 @@ lintGrin mPhaseName = do
       Nothing         -> pipelineLog $ printf "error:\n%s" (unlines errors)
     saveTransformationInfo "Lint" $ prettyLintExp lintExp
     mHptResult <- use psHPTResult
-    saveTransformationInfo "HPT-Result" mHptResult
+    case mHptResult of
+      Just hptResult -> saveTransformationInfo "HPT-Result" hptResult
+      Nothing -> pure ()
     failOnLintError <- view poFailOnLint
     when failOnLintError $ do
       -- FIXME: reenable after: undefined support ; transformation to inject default alts for pattern match errors

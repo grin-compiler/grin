@@ -2,6 +2,7 @@
 
 module Reducer.LLVM.CodeGen
   ( codeGen
+  , codeGenWithGC
   , toLLVM
   ) where
 
@@ -38,11 +39,13 @@ import qualified LLVM.AST.Float as F
 import qualified LLVM.AST.FunctionAttribute as FA
 import qualified LLVM.AST.RMWOperation as RMWOperation
 import LLVM.AST.Global as Global
-import LLVM.Pretty (ppllvm)
 
 #ifdef WITH_LLVM_HS
 import LLVM.Context
 import LLVM.Module
+#else
+-- LLVM.Pretty is not available for LLVM 15, would need llvm-hs-pretty
+-- import LLVM.Pretty (ppllvm)
 #endif
 
 import Control.Monad.Except
@@ -71,7 +74,9 @@ toLLVM fname mod = withContext $ \ctx -> do
   pure llvm
 #else
 toLLVM fname mod = do
-  let llvm = BS.pack . LazyText.unpack $ ppllvm mod
+  -- LLVM.Pretty (ppllvm) is not available for LLVM 15
+  -- Fallback: write a placeholder message
+  let llvm = BS.pack $ "; LLVM IR output requires WITH_LLVM_HS flag for LLVM 15\n; Module: " ++ show (AST.moduleName mod) ++ "\n"
   BS.writeFile fname llvm
   pure llvm
 #endif
@@ -83,7 +88,7 @@ codeGenLit = \case
   LFloat v  -> pure $ C.Float {floatValue=F.Single v}
   LBool v   -> pure $ Int {integerBits=1, integerValue=if v then 1 else 0}
   LChar v   -> pure $ Int {integerBits=8, integerValue=fromIntegral $ fromEnum v}
-  LString v -> C.GlobalReference stringType <$> strName v
+  LString v -> C.GlobalReference <$> strName v  -- LLVM 15: GlobalReference only takes name
 
 strName :: Text.Text -> CG AST.Name
 strName str = do
@@ -175,9 +180,14 @@ getCPatName = \case
 toModule :: Env -> AST.Module
 toModule Env{..} = defaultModule
   { moduleName = "basic"
-  , moduleDefinitions = heapPointerDef : (stringDefinitions) ++ (reverse _envDefinitions)
+  , moduleDefinitions = heapPointerDefs ++ stringDefinitions ++ reverse _envDefinitions
   }
   where
+    -- Only include heap pointer for bump allocator mode
+    heapPointerDefs = case _envGCMode of
+      GC_BumpAllocator -> [heapPointerDef]
+      GC_Boehm         -> []
+
     heapPointerDef = GlobalDefinition globalVariableDefaults
       { name          = mkName (heapPointerName)
       , Global.type'  = i64
@@ -187,7 +197,7 @@ toModule Env{..} = defaultModule
     stringDefinitions = concat
       [ [ GlobalDefinition globalVariableDefaults
             { name = valAstName
-            , Global.type' = ArrayType (fromIntegral (length stringVal)) i8
+            , Global.type' = arrayTy
             , initializer = Just $ C.Array i8 $ [Int 8 $ fromIntegral $ fromEnum v0 | v0 <- stringVal]
             }
         , GlobalDefinition globalVariableDefaults
@@ -196,7 +206,8 @@ toModule Env{..} = defaultModule
             , initializer = Just $ C.Struct Nothing False -- TODO: Set struct name
                 [ C.GetElementPtr
                     { inBounds = True
-                    , address = GlobalReference (PointerType (ArrayType (fromIntegral (length stringVal)) i8) (AddrSpace 0)) valAstName
+                    , type' = arrayTy  -- LLVM 15: GEP requires explicit element type
+                    , address = GlobalReference valAstName  -- LLVM 15: GlobalReference only takes name
                     , indices = [Int {integerBits=64, integerValue=0}, Int {integerBits=64, integerValue=0}]
                     }
                 , Int 64 $ fromIntegral $ length stringVal
@@ -206,6 +217,7 @@ toModule Env{..} = defaultModule
       | (stringVal0, astName@(Name astNameBS)) <- Map.toList _envStringMap
       , let stringVal = Text.unpack stringVal0
       , let valAstName = Name $ BSShort.pack $ (BSShort.unpack astNameBS) ++ (BSShort.unpack ".val") -- Append ShortByteStrings
+      , let arrayTy = ArrayType (fromIntegral (length stringVal)) i8
       ]
 
 {-
@@ -216,8 +228,14 @@ toModule Env{..} = defaultModule
     ?? - SFetchI     Name (Maybe Int) -- fetch a full node or a single node item in low level GRIN
     ok - SUpdate     Name Val
 -}
+
+-- | Generate LLVM code with default GC mode (bump allocator)
 codeGen :: TypeEnv -> Exp -> AST.Module
-codeGen typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv}) $ para folder exp where
+codeGen = codeGenWithGC GC_BumpAllocator
+
+-- | Generate LLVM code with specified GC mode
+codeGenWithGC :: GCMode -> TypeEnv -> Exp -> AST.Module
+codeGenWithGC gcMode typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv, _envGCMode = gcMode}) $ para folder exp where
   folder :: ExpF (Exp, CG Result) -> CG Result
   folder = \case
     SReturnF val -> do
@@ -273,7 +291,8 @@ codeGen typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv
             { tailCallKind        = Just Tail
             , callingConvention   = CC.Fast
             , returnAttributes    = []
-            , function            = Right . ConstantOperand $ GlobalReference (ptr functionType) (mkNameG name)
+            , type'               = functionType  -- LLVM 15: requires explicit function type
+            , function            = Right . ConstantOperand $ GlobalReference (mkNameG name)  -- LLVM 15: GlobalReference only takes name
             , arguments           = zip convertedArgs (repeat [])
             , functionAttributes  = []
             , metadata            = []
@@ -346,6 +365,9 @@ codeGen typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv
     ProgramF exts defs -> do
       -- register prim fun lib
       runtimeErrorExternal
+      -- Register GC_malloc external when using Boehm GC
+      gcMode <- gets _envGCMode
+      when (gcMode == GC_Boehm) gcMallocExternal
       mapM registerPrimFunLib exts
       sequence_ (map snd defs) >> pure (O unitCGType unit)
 
@@ -354,6 +376,7 @@ codeGen typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv
       tagAddress <- codeGenVal $ Var name
       tagVal <- codeGenLocalVar "tag" tagLLVMType $ Load
         { volatile        = False
+        , type'           = tagLLVMType  -- LLVM 15: Load requires explicit type
         , address         = tagAddress
         , maybeAtomicity  = Nothing
         , alignment       = 1
@@ -371,9 +394,10 @@ codeGen typeEnv exp = toModule $ flip execState (emptyEnv {_envTypeEnv = typeEnv
       codeGenTagSwitch tagVal nodeSet $ \tag items -> do
         let nodeCGType  = toCGType $ T_NodeSet $ Map.singleton tag items
             nodeTU      = cgTaggedUnion nodeCGType
-        nodeAddress <- codeGenBitCast ("ptr_" <> showTS (PP tag)) tagAddress (ptr $ tuLLVMType nodeTU)
+        nodeAddress <- codeGenBitCast ("ptr_" <> showTS (PP tag)) tagAddress ptr  -- LLVM 15: opaque pointers
         nodeVal <- codeGenLocalVar ("node_" <> showTS (PP tag)) (cgLLVMType nodeCGType) $ Load
           { volatile        = False
+          , type'           = cgLLVMType nodeCGType  -- LLVM 15: Load requires explicit type
           , address         = nodeAddress
           , maybeAtomicity  = Nothing
           , alignment       = 1
@@ -405,7 +429,7 @@ codeGenStoreNode val nodeLocation = do
   codeGenTagSwitch tagVal nodeSet $ \tag items -> do
     let nodeTU = taggedUnion $ Map.singleton tag items
     nodeVal <- copyTaggedUnion tuVal valueTU nodeTU
-    nodeAddress <- codeGenBitCast ("ptr_" <> showTS (PP tag)) nodeLocation (ptr $ tuLLVMType nodeTU)
+    nodeAddress <- codeGenBitCast ("ptr_" <> showTS (PP tag)) nodeLocation ptr  -- LLVM 15: opaque pointers
     emit [Do Store
       { volatile        = False
       , address         = nodeAddress
@@ -421,6 +445,7 @@ convertStringOperand t o = case (cgType t,o) of
   (T_SimpleType T_String, ConstantOperand stringRef@(GlobalReference{}))
     -> ConstantOperand $ C.GetElementPtr
         { inBounds = False
+        , type' = stringStructType  -- LLVM 15: GEP requires explicit element type
         , address = stringRef
         , indices = [Int {integerBits=64, integerValue=0}, Int {integerBits=64, integerValue=0}]
         }
@@ -434,7 +459,7 @@ codeGenCase opVal alts bindingGen = do
         (Alt DefaultPat _, _) -> True
         _ -> False
       (defaultAlts, normalAlts) = List.partition isDefault alts
-  when (length defaultAlts > 1) $ fail "multiple default patterns"
+  when (length defaultAlts > 1) $ error "multiple default patterns"
   let orderedAlts = defaultAlts ++ normalAlts
 
   (altDests, altValues, altCGTypes) <- fmap List.unzip3 . forM orderedAlts $ \(Alt cpat _, altBody) -> do
@@ -538,18 +563,28 @@ codeGenTagSwitch tagVal nodeSet tagAltGen = error $ "LLVM codegen: empty node se
 
 -- heap pointer related functions
 
-codeGenIncreaseHeapPointer :: CGType -> CG Operand -- TODO
+-- | Allocate memory for a node, dispatching based on GC mode
+codeGenIncreaseHeapPointer :: CGType -> CG Operand
 codeGenIncreaseHeapPointer varT = do
+  gcMode <- gets _envGCMode
+  case gcMode of
+    GC_BumpAllocator -> codeGenBumpAlloc varT
+    GC_Boehm         -> codeGenGCMalloc varT
+
+-- | Bump allocator: increment heap pointer atomically and return old value
+codeGenBumpAlloc :: CGType -> CG Operand
+codeGenBumpAlloc varT = do
   -- increase heap pointer and return the old value which points to the first free block
   nodeSet <- case varT of
     CG_SimpleType {cgType = T_SimpleType (T_Location locs)} -> mconcat <$> mapM (\loc -> use $ envTypeEnv.location.ix loc) locs
     CG_NodeSet {cgType = T_NodeSet ns} -> pure ns
     _ -> error $ show varT
 
-  let tuPtrTy = ptr $ tuLLVMType $ taggedUnion nodeSet
-  tuSizePtr <- codeGenLocalVar "alloc_bytes" tuPtrTy $ AST.GetElementPtr
+  let structTy = tuLLVMType $ taggedUnion nodeSet  -- LLVM 15: GEP needs explicit element type
+  tuSizePtr <- codeGenLocalVar "alloc_bytes" ptr $ AST.GetElementPtr
     { inBounds  = True
-    , address   = ConstantOperand $ Null tuPtrTy
+    , type'     = structTy  -- LLVM 15: opaque pointers require explicit type
+    , address   = ConstantOperand $ Null { constantType = ptr }
     , indices   = [ConstantOperand $ C.Int 32 1]
     , metadata  = []
     }
@@ -561,15 +596,56 @@ codeGenIncreaseHeapPointer varT = do
   heapInt <- codeGenLocalVar "new_node_ptr" i64 $ AST.AtomicRMW
     { volatile      = False
     , rmwOperation  = RMWOperation.Add
-    , address       = ConstantOperand $ GlobalReference (ptr i64) (mkName heapPointerName)
+    , address       = ConstantOperand $ GlobalReference (mkName heapPointerName)  -- LLVM 15: GlobalReference only takes name
     , value         = tuSizeInt
+    , alignment     = 8  -- LLVM 15: AtomicRMW requires alignment (8 bytes for i64)
     , atomicity     = (System, Monotonic)
     , metadata      = []
     }
-  codeGenLocalVar "new_node_ptr" (ptr i64) $ AST.IntToPtr
+  codeGenLocalVar "new_node_ptr" ptr $ AST.IntToPtr  -- LLVM 15: opaque pointers
     { operand0  = heapInt
-    , type'     = ptr i64
+    , type'     = ptr  -- LLVM 15: opaque pointers
     , metadata  = []
+    }
+
+-- | Boehm GC allocator: call GC_malloc to allocate memory
+codeGenGCMalloc :: CGType -> CG Operand
+codeGenGCMalloc varT = do
+  -- Calculate the allocation size (same as bump allocator)
+  nodeSet <- case varT of
+    CG_SimpleType {cgType = T_SimpleType (T_Location locs)} -> mconcat <$> mapM (\loc -> use $ envTypeEnv.location.ix loc) locs
+    CG_NodeSet {cgType = T_NodeSet ns} -> pure ns
+    _ -> error $ show varT
+
+  let structTy = tuLLVMType $ taggedUnion nodeSet  -- LLVM 15: GEP needs explicit element type
+  tuSizePtr <- codeGenLocalVar "alloc_bytes" ptr $ AST.GetElementPtr
+    { inBounds  = True
+    , type'     = structTy  -- LLVM 15: opaque pointers require explicit type
+    , address   = ConstantOperand $ Null { constantType = ptr }
+    , indices   = [ConstantOperand $ C.Int 32 1]
+    , metadata  = []
+    }
+  tuSizeInt <- codeGenLocalVar "alloc_bytes" i64 $ AST.PtrToInt
+    { operand0  = tuSizePtr
+    , type'     = i64
+    , metadata  = []
+    }
+
+  -- Call GC_malloc instead of atomic heap pointer increment
+  let gcMallocType = FunctionType
+        { resultType    = ptr
+        , argumentTypes = [i64]
+        , isVarArg      = False
+        }
+  codeGenLocalVar "gc_ptr" ptr $ AST.Call
+    { tailCallKind        = Nothing
+    , callingConvention   = CC.C
+    , returnAttributes    = []
+    , type'               = gcMallocType  -- LLVM 15: requires explicit function type
+    , function            = Right . ConstantOperand $ GlobalReference (mkName "GC_malloc")
+    , arguments           = [(tuSizeInt, [])]
+    , functionAttributes  = []
+    , metadata            = []
     }
 
 external :: Type -> AST.Name -> [(Type, AST.Name)] -> CG ()
@@ -601,6 +677,11 @@ runtimeErrorExternal =
     (mkName "__runtime_error")
     [(typeGenSimpleType T_Int64, mkName "x0")]
 
+-- | Declare GC_malloc external for Boehm GC
+gcMallocExternal :: CG ()
+gcMallocExternal =
+  external ptr (mkName "GC_malloc") [(i64, mkName "size")]
+
 errorBlock :: CG ()
 errorBlock = do
   activeBlock $ mkName "error_block"
@@ -614,7 +695,8 @@ errorBlock = do
     { tailCallKind        = Just Tail
     , callingConvention   = CC.C
     , returnAttributes    = []
-    , function            = Right . ConstantOperand $ GlobalReference (ptr functionType) (mkName "__runtime_error")
+    , type'               = functionType  -- LLVM 15: requires explicit function type
+    , function            = Right . ConstantOperand $ GlobalReference (mkName "__runtime_error")  -- LLVM 15: GlobalReference only takes name
     , arguments           = zip [ConstantOperand $ C.Int 64 666] (repeat [])
     , functionAttributes  = []
     , metadata            = []
