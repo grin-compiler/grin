@@ -89,7 +89,7 @@ Conceptually the HPT analysis is done like the generic eval function was inlined
 ### HPT IR improvements
 
 - basic block support with block ID, useful for
-  - one time variable intialization
+  - one time variable initialization
   - tracking function body
   - if body
   - tracking of live or dead code

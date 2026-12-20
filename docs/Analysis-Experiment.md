@@ -17,7 +17,7 @@ TODO/Experiments:
   - keep closures in lambda
   - lambda type inference (unification)
   - experiment: stg/lambda level whole program analysis
-    - with explicit stg-style closure representaion in lambda track closures and it's saturation status ; this could subsume grin's eval/apply tracking/approximation
+    - with explicit stg-style closure representation in lambda track closures and it's saturation status ; this could subsume grin's eval/apply tracking/approximation
     - implement andersen style: with souffle
       - closure tacker ; generate specialised eval and Pnode constructions during lambda -> grin compilation
       - accurate live variable/datafield analysis
